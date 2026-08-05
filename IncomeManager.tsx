@@ -30,60 +30,81 @@ import {
   type PaymentMethod,
 } from "@/types/accounting";
 
+const INCOME_SOURCES = [
+  { value: "manual", label: "Manual Entry" },
+  { value: "sales_module", label: "Sales Module" },
+  { value: "pos", label: "POS" },
+  { value: "bank_statement", label: "Bank Statement" },
+  { value: "investment_income", label: "Investment Income" },
+  { value: "rental_income", label: "Rental Income" },
+  { value: "other_income", label: "Other Income" },
+] as const;
+
+const PAYMENT_STATUSES = [
+  { value: "pending", label: "Pending" },
+  { value: "partially_paid", label: "Partially Paid" },
+  { value: "paid", label: "Paid" },
+] as const;
+
+const POSTING_STATUSES = [
+  { value: "draft", label: "Draft" },
+  { value: "posted", label: "Posted" },
+  { value: "reversed", label: "Reversed" },
+] as const;
+
 const schema = z.object({
   entry_date: z.string().min(1, "Date is required"),
   customer: z.string().trim().max(160).optional(),
   invoice_number: z.string().trim().max(80).optional(),
   account_id: z.string().uuid().nullable(),
+  income_source: z.enum([
+    "manual",
+    "sales_module",
+    "pos",
+    "bank_statement",
+    "investment_income",
+    "rental_income",
+    "other_income",
+  ]),
+  branch: z.string().trim().max(120).optional(),
+  department: z.string().trim().max(120).optional(),
+  received_by: z.string().trim().max(120).optional(),
   description: z.string().trim().max(1000).optional(),
   amount: z.number().nonnegative("Amount cannot be negative").max(1_000_000_000),
   vat_amount: z.number().nonnegative().max(1_000_000_000),
   tax_amount: z.number().nonnegative().max(1_000_000_000),
   amount_received: z.number().nonnegative().max(1_000_000_000),
+  payment_method: z.string().trim().min(1),
   bank: z.string().trim().max(120).optional(),
   reference: z.string().trim().max(120).optional(),
+  payment_status: z.enum(["pending", "partially_paid", "paid"]),
+  posting_status: z.enum(["draft", "posted", "reversed"]),
   notes: z.string().trim().max(2000).optional(),
 });
 
+const roundTwo = (value: number) => Number(value.toFixed(2));
+const incomeSourceLabel = (value: string) => INCOME_SOURCES.find((item) => item.value === value)?.label ?? value;
+
 const emptyForm = () => ({
   entry_date: toISODate(new Date()),
-
   customer: "",
-
   invoice_number: "",
-
   account_id: null as string | null,
-
   income_source: "manual",
-
   branch: "",
-
   department: "",
-
   received_by: "",
-
   description: "",
-
   amount: 0,
-
   vat_amount: 0,
-
   tax_amount: 0,
-
   amount_received: 0,
-
   payment_method: "bank_transfer" as PaymentMethod,
-
   bank: "",
-
   reference: "",
-
   payment_status: "paid",
-
   posting_status: "draft",
-
   status: "paid" as EntryStatus,
-
   notes: "",
 });
 
@@ -101,6 +122,7 @@ export const IncomeManager = () => {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<IncomeEntry | null>(null);
   const [form, setForm] = useState(emptyForm());
+  const [vatOverride, setVatOverride] = useState(false);
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
@@ -110,6 +132,36 @@ export const IncomeManager = () => {
   const [sortDesc, setSortDesc] = useState(true);
 
   const accountName = (id: string | null) => accounts.find((a) => a.id === id)?.name ?? "Uncategorised";
+  const vatRate = Number(settings?.vat_rate ?? 0) / 100;
+  const computeVatAmount = (amount: number) => roundTwo(amount * vatRate);
+  const computeAmountReceived = (amount: number, vatAmount: number, taxAmount: number) =>
+    roundTwo(amount + vatAmount - taxAmount);
+
+  const updateForm = (patch: Partial<ReturnType<typeof emptyForm>>) => {
+    setForm((current) => {
+      const next = { ...current, ...patch };
+      const vatAmount = vatOverride ? next.vat_amount : computeVatAmount(next.amount);
+      const amountReceived = computeAmountReceived(next.amount, vatAmount, next.tax_amount);
+      return { ...next, vat_amount: vatAmount, amount_received: amountReceived };
+    });
+  };
+
+  const toggleVatOverride = () => {
+    setVatOverride((current) => {
+      const nextOverride = !current;
+      if (!nextOverride) {
+        setForm((previous) => {
+          const vatAmount = computeVatAmount(previous.amount);
+          return {
+            ...previous,
+            vat_amount: vatAmount,
+            amount_received: computeAmountReceived(previous.amount, vatAmount, previous.tax_amount),
+          };
+        });
+      }
+      return nextOverride;
+    });
+  };
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -125,6 +177,10 @@ export const IncomeManager = () => {
         i.bank,
         i.category,
         accountName(i.account_id),
+        i.branch,
+        i.department,
+        i.received_by,
+        incomeSourceLabel(i.income_source ?? "manual"),
         String(i.amount),
         i.entry_date,
       ]
@@ -142,17 +198,23 @@ export const IncomeManager = () => {
 
   const openNew = () => {
     setEditing(null);
+    setVatOverride(false);
     setForm(emptyForm());
     setOpen(true);
   };
 
   const openEdit = (row: IncomeEntry) => {
     setEditing(row);
+    setVatOverride(false);
     setForm({
       entry_date: row.entry_date,
       customer: row.customer ?? "",
       invoice_number: row.invoice_number ?? "",
       account_id: row.account_id,
+      income_source: row.income_source ?? "manual",
+      branch: row.branch ?? "",
+      department: row.department ?? "",
+      received_by: row.received_by ?? "",
       description: row.description ?? "",
       amount: Number(row.amount),
       vat_amount: Number(row.vat_amount),
@@ -161,15 +223,12 @@ export const IncomeManager = () => {
       payment_method: row.payment_method,
       bank: row.bank ?? "",
       reference: row.reference ?? "",
+      payment_status: row.payment_status ?? "paid",
+      posting_status: row.posting_status ?? "draft",
       status: row.status,
       notes: row.notes ?? "",
     });
     setOpen(true);
-  };
-
-  const applyVat = () => {
-    const rate = Number(settings?.vat_rate ?? 0) / 100;
-    setForm((f) => ({ ...f, vat_amount: Number((f.amount * rate).toFixed(2)) }));
   };
 
   const save = async () => {
@@ -184,6 +243,9 @@ export const IncomeManager = () => {
         ...form,
         customer: form.customer || null,
         invoice_number: form.invoice_number || null,
+        branch: form.branch || null,
+        department: form.department || null,
+        received_by: form.received_by || null,
         description: form.description || null,
         bank: form.bank || null,
         reference: form.reference || null,
@@ -210,12 +272,18 @@ export const IncomeManager = () => {
       Date: i.entry_date,
       Customer: i.customer ?? "",
       Invoice: i.invoice_number ?? "",
+      "Income Source": incomeSourceLabel(i.income_source ?? "manual"),
+      Branch: i.branch ?? "",
+      Department: i.department ?? "",
+      "Received By": i.received_by ?? "",
       Category: accountName(i.account_id),
       Description: i.description ?? "",
       Amount: Number(i.amount),
       VAT: Number(i.vat_amount),
       Tax: Number(i.tax_amount),
       "Payment Method": i.payment_method,
+      "Payment Status": i.payment_status,
+      "Posting Status": i.posting_status,
       Bank: i.bank ?? "",
       Reference: i.reference ?? "",
       Status: i.status,
